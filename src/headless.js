@@ -25,6 +25,15 @@ const COMPLETE_MARKER = FOLD_MARKER; // backward compat
  */
 const DEFAULT_TIMEOUT = 15 * 60 * 1000;
 
+/**
+ * Tool-stall watchdog window. If a headless session makes no progress (no
+ * streamed output, no new tool call, no new assistant message) for this long,
+ * abort it instead of waiting out the full wall-clock timeout. Headless never
+ * needs a human, so a silent gap this long means a hung tool or an unhandled
+ * permission ask. Override via options.stallAbortMs or SIDECAR_TOOL_STALL_SECONDS.
+ */
+const DEFAULT_STALL_ABORT_MS = 120 * 1000;
+
 
 /**
  * Wait for the OpenCode server to be ready using SDK health check
@@ -245,6 +254,15 @@ async function runHeadless(model, systemPrompt, userMessage, taskId, project, ti
     let sessionError = null; // Captures model/SDK errors from assistant messages
     const toolCalls = [];
 
+    // Stall watchdog: last time we saw real progress (streamed output, a new tool
+    // call, or a new assistant message). Used to abort a hung tool call instead of
+    // polling silently until the wall-clock timeout.
+    let lastActivityAt = Date.now();
+    const stallAbortMs = options.stallAbortMs
+      || (process.env.SIDECAR_TOOL_STALL_SECONDS
+        ? Number(process.env.SIDECAR_TOOL_STALL_SECONDS) * 1000
+        : DEFAULT_STALL_ABORT_MS);
+
     // Poll for completion by checking messages
     const startTime = Date.now();
     let pollCount = 0;
@@ -324,6 +342,7 @@ async function runHeadless(model, systemPrompt, userMessage, taskId, project, ti
                   // Append only the new portion (handles streaming growth)
                   const newText = part.text.slice(prevLen);
                   output += newText;
+                  lastActivityAt = Date.now();
                   seenTextParts.set(partId, part.text.length);
                   logMessage(conversationPath, {
                     role: 'assistant',
@@ -344,6 +363,7 @@ async function runHeadless(model, systemPrompt, userMessage, taskId, project, ti
                   input: part.input
                 };
                 toolCalls.push(toolCall);
+                lastActivityAt = Date.now();
                 logger.debug('Tool call detected (polling)', {
                   toolName: part.name,
                   toolId: part.id,
@@ -390,6 +410,30 @@ async function runHeadless(model, systemPrompt, userMessage, taskId, project, ti
             .filter(m => m.info?.role === 'assistant')
             .pop();
           assistantFinished = !!(lastAssistant?.info?.time?.completed);
+        }
+
+        // A new assistant message counts as progress for the stall watchdog.
+        if (currentAssistantMsgId && currentAssistantMsgId !== lastAssistantMsgId) {
+          lastActivityAt = Date.now();
+        }
+
+        // Stall watchdog: if the assistant hasn't finished and nothing has made
+        // progress for stallAbortMs, abort. external_directory is allowed at the
+        // server level (see buildServerOptions), so this backstops a genuinely
+        // hung tool or some other permission ask — fail fast instead of hanging
+        // to the wall-clock timeout.
+        if (!assistantFinished && (Date.now() - lastActivityAt) > stallAbortMs) {
+          const idleSec = Math.round((Date.now() - lastActivityAt) / 1000);
+          logger.warn('Headless stall watchdog fired — aborting session', { taskId, idleSec });
+          try {
+            const { abortSession } = require('./opencode-client');
+            await abortSession(client, sessionId);
+          } catch (stallAbortErr) {
+            logger.debug('abort after stall failed', { error: stallAbortErr.message });
+          }
+          sessionError = sessionError
+            || `Headless stall: no activity for ${idleSec}s (hung tool or unhandled permission); aborted to avoid an indefinite hang.`;
+          break;
         }
 
         logger.debug('Poll status', {
