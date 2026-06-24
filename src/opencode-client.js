@@ -414,6 +414,19 @@ function buildServerOptions(options = {}) {
     }
   }
 
+  // Headless/server mode has no UI to answer OpenCode permission "ask" prompts.
+  // The most common one is `external_directory` (any path outside the project
+  // root — e.g. /tmp/foo.diff or a sibling git worktree), which otherwise blocks
+  // the tool call indefinitely (the "Executing tool call..." headless stall when
+  // an agent is asked to read an out-of-project file). Allow it at the server
+  // level so headless reads of out-of-project files don't hang. buildServerOptions
+  // is only reached via startServer (headless + shared-server paths); interactive
+  // mode uses the Electron/TUI path and keeps its permission prompts.
+  config.permission = {
+    ...(config.permission || {}),
+    external_directory: 'allow',
+  };
+
   const serverOptions = {
     hostname: options.hostname || '127.0.0.1',
   };
